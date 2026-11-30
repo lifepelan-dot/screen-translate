@@ -2,6 +2,7 @@ package com.example.screentranslate
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -28,6 +29,10 @@ import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.common.model.RemoteModelManager
+import com.google.mlkit.nl.translate.TranslateLanguage
+import com.google.mlkit.nl.translate.TranslateRemoteModel
 
 object Cfg {
     val langNames = arrayOf(
@@ -253,6 +258,12 @@ class MainActivity : Activity() {
         spinnerRow(c1, "ترجمه به (مقصد)", Cfg.langNames, idx(Cfg.langCodes, sp.getString("target", "fa"))) {
             sp.edit().putString("target", Cfg.langCodes[it]).apply()
         }
+        val dl = Button(this)
+        dl.text = "دانلود مدل‌های آفلاین"
+        styleButton(dl, "#3A3F5C")
+        dl.textSize = 15f
+        dl.setOnClickListener { showDownloadDialog() }
+        c1.addView(dl, lpTop(18, dp(48)))
         root.addView(c1, lpTop(22))
 
         // ---- کارت نمایش
@@ -286,7 +297,9 @@ class MainActivity : Activity() {
                 "• برای بستن ترجمه روی صفحه بزنید.\n" +
                 "• وقتی دکمه کنار صفحه رفته، اولین لمس فقط آن را بیدار می‌کند.\n" +
                 "• دکمه را نگه دارید یا از اعلان «خاموش کردن» را بزنید تا برنامه بسته شود.\n" +
-                "• تنظیمات دکمه فوراً اعمال می‌شود؛ تنظیمات نمایش از ترجمه بعدی."
+                "• تنظیمات دکمه فوراً اعمال می‌شود؛ تنظیمات نمایش از ترجمه بعدی.\n" +
+                "• اگر زبان صفحه را می‌دانید (مثلاً چینی)، زبان مبدأ را دستی انتخاب کنید تا سریع‌تر و دقیق‌تر شود.\n" +
+                "• برای استفاده بدون اینترنت، یک‌بار «دانلود مدل‌های آفلاین» را بزنید و حالت ترجمه را آفلاین کنید."
         help.textSize = 13f
         help.setLineSpacing(0f, 1.3f)
         help.setTextColor(Color.parseColor("#8F9BC9"))
@@ -294,6 +307,54 @@ class MainActivity : Activity() {
         root.addView(help, lpTop(20))
 
         setContentView(scroll)
+    }
+
+    private fun showDownloadDialog() {
+        val checked = BooleanArray(Cfg.langCodes.size)
+        checked[Cfg.langCodes.indexOf("en")] = true
+        checked[Cfg.langCodes.indexOf("fa")] = true
+        AlertDialog.Builder(this)
+            .setTitle("زبان‌های موردنیاز برای حالت آفلاین")
+            .setMultiChoiceItems(Cfg.langNames, checked) { _, i, c -> checked[i] = c }
+            .setPositiveButton("دانلود") { _, _ -> downloadModels(checked) }
+            .setNegativeButton("لغو", null)
+            .show()
+    }
+
+    private fun reportDownload(ok: Int, bad: Int, total: Int) {
+        if (ok + bad >= total) {
+            Toast.makeText(this, "دانلود تمام شد. موفق: $ok، ناموفق: $bad", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun downloadModels(checked: BooleanArray) {
+        val codes = ArrayList<String>()
+        for (i in checked.indices) {
+            if (checked[i]) codes.add(Cfg.langCodes[i])
+        }
+        if (codes.isEmpty()) return
+        val total = codes.size
+        var ok = 0
+        var bad = 0
+        Toast.makeText(this, "دانلود شروع شد؛ ممکن است چند دقیقه طول بکشد", Toast.LENGTH_LONG).show()
+        val mgr = RemoteModelManager.getInstance()
+        for (code in codes) {
+            val lang = TranslateLanguage.fromLanguageTag(code)
+            if (lang == null) {
+                bad++
+                reportDownload(ok, bad, total)
+                continue
+            }
+            mgr.download(TranslateRemoteModel.Builder(lang).build(), DownloadConditions.Builder().build())
+                .addOnSuccessListener {
+                    ok++
+                    reportDownload(ok, bad, total)
+                }
+                .addOnFailureListener {
+                    bad++
+                    reportDownload(ok, bad, total)
+                }
+        }
     }
 
     private fun begin() {
