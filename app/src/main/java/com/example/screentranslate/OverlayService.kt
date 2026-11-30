@@ -25,6 +25,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.DisplayMetrics
+import android.util.LruCache
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -85,14 +86,41 @@ class OverlayService : Service() {
     private val translators = HashMap<String, Translator>()
     private val langId by lazy { LanguageIdentification.getClient() }
 
-    private val recognizers: List<TextRecognizer> by lazy {
-        listOf(
-            TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS),
-            TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()),
-            TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build()),
-            TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build()),
-            TextRecognition.getClient(DevanagariTextRecognizerOptions.Builder().build())
-        )
+    // موتورهای خواندن متن فقط وقتی لازم شدند ساخته می‌شوند و بعد از ۶۰ ثانیه بیکاری آزاد می‌شوند
+    private val recs = arrayOfNulls<TextRecognizer>(5)
+    private var currentBmp: Bitmap? = null
+    private val cache = LruCache<String, String>(300)
+
+    private fun rec(i: Int): TextRecognizer {
+        var r = recs[i]
+        if (r == null) {
+            r = when (i) {
+                0 -> TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                1 -> TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+                2 -> TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
+                3 -> TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build())
+                else -> TextRecognition.getClient(DevanagariTextRecognizerOptions.Builder().build())
+            }
+            recs[i] = r
+        }
+        return r
+    }
+
+    private fun freeRecognizers() {
+        for (i in recs.indices) {
+            try { recs[i]?.close() } catch (e: Exception) {}
+            recs[i] = null
+        }
+    }
+
+    private val freeRunnable = object : Runnable {
+        override fun run() {
+            if (busy) {
+                handler.postDelayed(this, 30000)
+                return
+            }
+            freeRecognizers()
+        }
     }
 
     private val rtlLangs = setOf("fa", "ar", "ur")
@@ -195,6 +223,27 @@ class OverlayService : Service() {
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             r.surface, null, handler
         )
+        // تا وقتی ترجمه نمی‌خواهید، ضبط صفحه خاموش است تا گوشی کند نشود
+        handler.post { detachCapture() }
+    }
+
+    private fun attachCapture() {
+        try {
+            virtualDisplay?.surface = reader?.surface
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun detachCapture() {
+        try {
+            virtualDisplay?.surface = null
+        } catch (e: Exception) {
+        }
+        try {
+            lastImage?.close()
+        } catch (e: Exception) {
+        }
+        lastImage = null
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -354,26 +403,36 @@ class OverlayService : Service() {
         if (busy) return
         busy = true
         handler.removeCallbacks(dockRunnable)
-        ball?.visibility = View.INVISIBLE
-        handler.postDelayed({ capture() }, 350)
+        attachCapture()
+        handler.postDelayed({ ball?.visibility = View.INVISIBLE }, 120)
+        handler.postDelayed({ capture(0) }, 470)
     }
 
     // ------------------------------------------------------------------
     // گرفتن تصویر و خواندن متن
     // ------------------------------------------------------------------
 
-    private fun capture() {
+    private fun capture(retry: Int) {
+        if (destroyed) return
         val img = lastImage
         if (img == null) {
+            if (retry < 2) {
+                handler.postDelayed({ capture(retry + 1) }, 300)
+                return
+            }
+            detachCapture()
             fail("تصویری گرفته نشد، دوباره امتحان کنید")
             return
         }
         val bmp = try {
             imageToBitmap(img)
         } catch (e: Exception) {
+            detachCapture()
             fail("خطا در گرفتن تصویر")
             return
         }
+        detachCapture()
+        currentBmp = bmp
         val source = Cfg.sp(this).getString("source", "auto") ?: "auto"
         val order = when (source) {
             "auto" -> listOf(0, 1, 2, 3, 4)
@@ -402,10 +461,15 @@ class OverlayService : Service() {
             pickBest(results)
             return
         }
-        recognizers[order[k]].process(input)
+        rec(order[k]).process(input)
             .addOnSuccessListener { t ->
                 results.add(t)
-                runRecognizers(input, order, k + 1, results)
+                // اگر متن لاتین کافی بود، سراغ موتورهای سنگین‌تر نمی‌رویم
+                if (k == 0 && order.size > 1 && t.text.count { ch -> ch.isLetter() } >= 25) {
+                    pickBest(results)
+                } else {
+                    runRecognizers(input, order, k + 1, results)
+                }
             }
             .addOnFailureListener {
                 runRecognizers(input, order, k + 1, results)
@@ -413,6 +477,10 @@ class OverlayService : Service() {
     }
 
     private fun pickBest(results: List<Text>) {
+        try { currentBmp?.recycle() } catch (e: Exception) {}
+        currentBmp = null
+        handler.removeCallbacks(freeRunnable)
+        handler.postDelayed(freeRunnable, 60000)
         if (results.isEmpty()) {
             fail("خطا در تشخیص متن")
             return
@@ -426,7 +494,7 @@ class OverlayService : Service() {
 
         val blocks = best.textBlocks.filter { blk ->
             blk.boundingBox != null && blk.text.count { ch -> ch.isLetter() } >= 2
-        }
+        }.take(60)
         if (blocks.isEmpty()) {
             fail("متنی پیدا نشد")
             return
@@ -526,6 +594,9 @@ class OverlayService : Service() {
     }
 
     private fun googleTranslate(text: String, sl: String, tl: String): String? {
+        val key = "$sl|$tl|$text"
+        val hit = cache.get(key)
+        if (hit != null) return hit
         var conn: HttpURLConnection? = null
         try {
             val query = "client=gtx&dt=t&sl=" + URLEncoder.encode(sl, "UTF-8") +
@@ -548,7 +619,9 @@ class OverlayService : Service() {
                 val p = parts.optJSONArray(i)
                 if (p != null) sb.append(p.optString(0))
             }
-            return sb.toString()
+            val res = sb.toString()
+            if (res.isNotBlank()) cache.put(key, res)
+            return res
         } catch (e: Exception) {
             return null
         } finally {
@@ -697,8 +770,12 @@ class OverlayService : Service() {
             PixelFormat.TRANSLUCENT
         )
         lp.gravity = Gravity.TOP or Gravity.START
-        wm.addView(root, lp)
-        resultView = root
+        try {
+            wm.addView(root, lp)
+            resultView = root
+        } catch (e: Exception) {
+            fail("نمایش ترجمه ممکن نشد؛ مجوز نمایش روی برنامه‌ها را بررسی کنید")
+        }
     }
 
     private fun removeResult() {
@@ -717,6 +794,9 @@ class OverlayService : Service() {
 
     private fun fail(msg: String) {
         if (destroyed) return
+        detachCapture()
+        try { currentBmp?.recycle() } catch (e: Exception) {}
+        currentBmp = null
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         ball?.alpha = 1f
         ball?.visibility = View.VISIBLE
@@ -736,6 +816,8 @@ class OverlayService : Service() {
         try { reader?.close() } catch (e: Exception) {}
         try { projection?.stop() } catch (e: Exception) {}
         try { pool.shutdownNow() } catch (e: Exception) {}
+        freeRecognizers()
+        try { currentBmp?.recycle() } catch (e: Exception) {}
         for (t in translators.values) {
             try { t.close() } catch (e: Exception) {}
         }
